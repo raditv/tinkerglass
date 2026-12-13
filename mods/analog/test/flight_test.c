@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+/* Feed the real reader and viewer counters without USB, a screen or a writing thread. */
+#define g_out radio_out
+#include "../view/radio.c"
+#undef g_out
+static int viewer_main(int, char **) __attribute__((unused));
+#define main viewer_main
+#include "../view/view.c"
+#undef main
+#include <assert.h>
+
+static void frame(void) {
+    static uint8_t data[RADIO_FRAME];
+    const struct iqp_frame_hdr h = { .magic = IQP_MAGIC, .fmt = IQP_FMT_PHASE8, .n = RADIO_FRAME - sizeof h };
+    memcpy(data, &h, sizeof h);
+    R.buf = data; R.head = R.have = 1; R.pos = 0; R.len = sizeof data;
+    assert(take_frame(sizeof data) == 0);
+}
+
+static void backlog_test(void) {
+    C.rd = UINT32_MAX - 1; C.wr = C.rd + 4;
+    for (unsigned i = 0; i < 4; i++) {
+        block_t *b = &C.b[(C.rd + i) % BLOCKS];
+        b->t_us = 1 + i * 4000; b->n = 4000; b->lost = 10;
+    }
+    g_low_latency = 1;
+    check_backlog();
+    assert(C.skipped == 0 && C.backlog_us == 12000);
+    C.b[1].t_us++;
+    g_low_latency = 0;
+    check_backlog();
+    assert(C.skipped == 0 && C.backlog_us == 12001);
+    g_low_latency = 1;
+    check_backlog();
+    assert(C.rd == 0 && C.skipped == 2 && C.b[0].lost == 8030 && C.b[1].lost == 10);
+    check_backlog();
+    assert(C.skipped == 2);
+    C.wr = BLOCKS; C.b[BLOCKS - 1].t_us = 90000;
+    C.b[0].lost = UINT32_MAX;
+    check_backlog();
+    assert(C.rd == BLOCKS - 1 && C.b[C.rd].lost == UINT32_MAX);
+    g_low_latency = 0;
+    C.wr = C.rd = C.skipped = 0; C.backlog_us = 0;
+}
+
+int main(void) {
+    backlog_test();
+    static radio_frame_t ring[RING];
+    R.ring = ring;
+    cond_init();
+    g_status = "analog.status";
+    assert(sem_init(&g_later.sem, 0, 0) == 0);
+    const uint64_t start = 1000000;
+    R.st.frame_bytes = 123456789; R.st.queue_peak = RING;
+    flight_report(5800, start, start);
+    assert(!R.st.queue_peak && !g_later.f[LATER_PROFILE].full);
+
+    for (unsigned i = 0; i < RING + 1; i++) frame();
+    assert(R.st.overruns == 1 && R.st.frame_bytes == 123456789 + (RING + 1) * RADIO_FRAME);
+    for (unsigned i = 0; i < RING; i++) {
+        assert(radio_next(0) == &ring[i]);
+        radio_done();
+    }
+    frame();
+    assert(radio_next(0)->u.h.lost == RADIO_FRAME - sizeof(struct iqp_frame_hdr));
+    R.st.restarts++; R.st.silent_ms = 321;
+    flight_report(5800, start + 250000, start);
+    assert(strstr(g_later.f[LATER_STREAM].text, "321 ms"));
+    assert(R.st.queue_peak == RING && !g_later.f[LATER_FLIGHT].full);
+    g_later.f[LATER_STREAM].full = 0;
+
+    C.wr = 2; C.peak = 5; C.pairs[0] = 1; C.pairs[1] = 3;
+    unsigned bins[65] = { [3] = 94, [12] = 4, [64] = 2 };
+    assert(delay_percentile(bins, 100, 50) == 3 && delay_percentile(bins, 100, 95) == 12);
+    assert(delay_percentile(bins, 100, 99) == 64 && delay_percentile(bins, 0, 95) == -1);
+    G.delay[2] = G.delay[4] = 1;
+    C.backlog_us = 15125; C.skipped = 4;
+    G.n = 2; G.sum = 6000; G.max = 4000; G.tears = 1;
+    g_out.shown = 500; g_out.late = 3; g_out.no_buffer = 1; g_out.recovered = 4;
+    g_out.missed = g_out.missed_clear = 1;
+    V.lost = RADIO_RATE / 10;
+    R.st.restarts++;
+    flight_log(LATER_GAIN, "gain event");
+    flight_report(5800, start + 10000000, start);
+    const char *log = g_later.f[LATER_FLIGHT].text, *perf = g_later.f[LATER_PROFILE].text;
+    assert(g_later.f[LATER_STREAM].full && g_later.f[LATER_GAIN].full);
+    assert(strstr(log, "decoder 1.00%") && strstr(log, "restarts 2") && strstr(log, "pairs 75%"));
+    assert(strstr(perf, "window=10.000") && strstr(perf, "usb_frame_MiB_s=0.10"));
+    assert(strstr(perf, "radio_queue=1 radio_peak=128 radio_overruns=1 decoder_queue=2 decoder_peak=5"));
+    assert(strstr(perf, "shown_fields=500 late_fields=3 no_buffer=1 recovered_fields=4"));
+    assert(strstr(perf, "line_panel_mean_ms=3.000 line_panel_max_ms=4.000 line_groups=2 missed_groups=1 "));
+    assert(strstr(perf, "missed_fields=1 missed_clear_fields=1 "));
+    assert(strstr(perf, "line_panel_p50_ms=2 line_panel_p95_ms=4 line_panel_p99_ms=4 "));
+    assert(strstr(perf, "backlog_max_ms=15.125 skipped_blocks=4 low_latency=0\n"));
+
+    g_later.f[LATER_STREAM].full = g_later.f[LATER_FLIGHT].full = g_later.f[LATER_PROFILE].full = 0;
+    radio_done(); C.rd = C.wr;
+    flight_report(5800, start + 20500000, start);
+    assert(!g_later.f[LATER_STREAM].full && strstr(log, "restarts 0") && strstr(log, "pairs 0%"));
+    assert(strstr(perf, "window=10.500") && strstr(perf, "usb_frame_MiB_s=0.00"));
+    assert(strstr(perf, "radio_queue=0 radio_peak=1 radio_overruns=0 decoder_queue=0 decoder_peak=2"));
+    assert(strstr(perf, "shown_fields=0 late_fields=0 no_buffer=0 recovered_fields=0"));
+    assert(strstr(perf, "line_panel_mean_ms=-1.000 line_panel_max_ms=-1.000 line_groups=0 missed_groups=0 "));
+    assert(strstr(perf, "missed_fields=0 missed_clear_fields=0 "));
+    assert(strstr(perf, "line_panel_p95_ms=-1 line_panel_p99_ms=-1 backlog_max_ms=0.000 skipped_blocks=0"));
+    R.st.failed = 1;
+    flight_report(5800, start + 20500001, start);
+    assert(strstr(g_later.f[LATER_STREAM].text, "given up"));
+    sem_destroy(&g_later.sem);
+    return 0;
+}

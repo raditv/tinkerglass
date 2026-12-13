@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "radio.h"
+#include "queue_notify.h"
 #include "tg_contract.h"
 #include <dirent.h>
 #include <errno.h>
@@ -317,8 +318,9 @@ static int take_frame(unsigned bytes) {
     else { f->u.h.lost += R.carry; R.carry = 0; f->t_us = now_us(); }
     pthread_mutex_lock(&R.mu);
     R.st.frames++;
+    R.st.frame_bytes += bytes;
     if (full) R.st.overruns++;
-    else { R.wr++; pthread_cond_signal(&R.cv); }
+    else queue_publish(&R.wr, R.rd, &R.st.queue_peak, &R.cv);
     pthread_mutex_unlock(&R.mu);
     return 0;
 }
@@ -516,13 +518,15 @@ int radio_start(int antennas, uint32_t flags) {
 }
 
 radio_frame_t *radio_next(int ms) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_nsec += (long)(ms % 1000) * 1000000L; t.tv_sec += ms / 1000;
-    if (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; t.tv_sec++; }
     pthread_mutex_lock(&R.mu);
-    while (R.wr == R.rd && !R.st.failed)
-        if (pthread_cond_timedwait(&R.cv, &R.mu, &t) != 0) break;
+    if (R.wr == R.rd && !R.st.failed) {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        t.tv_nsec += (long)(ms % 1000) * 1000000L; t.tv_sec += ms / 1000;
+        if (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; t.tv_sec++; }
+        while (R.wr == R.rd && !R.st.failed)
+            if (pthread_cond_timedwait(&R.cv, &R.mu, &t) != 0) break;
+    }
     radio_frame_t *f = R.wr == R.rd ? NULL : &R.ring[R.rd % RING];
     pthread_mutex_unlock(&R.mu);
     return f;
@@ -534,7 +538,12 @@ void radio_done(void) {
     pthread_mutex_unlock(&R.mu);
 }
 
-void radio_stats(radio_stats_t *s) { pthread_mutex_lock(&R.mu); *s = R.st; pthread_mutex_unlock(&R.mu); }
+void radio_stats(radio_stats_t *s, int reset_peak) {
+    pthread_mutex_lock(&R.mu);
+    *s = R.st; s->queue_depth = R.wr - R.rd;
+    if (reset_peak) R.st.queue_peak = s->queue_depth;
+    pthread_mutex_unlock(&R.mu);
+}
 
 void radio_stop(void) {
     if (!R.running) return;

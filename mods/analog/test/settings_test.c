@@ -51,12 +51,21 @@ static int click(int on) {
 }
 
 int main(void) {
+    CHECK(!from("").low_latency && !from("low_latency=invalid").low_latency);
+    CHECK(from("low_latency=1").low_latency && !from("low_latency=0").low_latency);
     analog_settings_t s;
     settings_read("/nonexistent/analog.conf", &s);
-    CHECK(s.wide == 1 && s.combine == 2 && s.click_filter == CVBS_CLICK_IMPULSES && s.temporal == 1);
+    CHECK(s.wide == 1 && s.combine == 2 && s.click_filter == CVBS_CLICK_IMPULSES && s.temporal == 1 && !s.shape_wide);
     CHECK(s.channel_filter == 1 && s.steady_black == 1 && s.flywheel == 1 && s.hold_lost == 1);
     s = from("record_fields=1\nbandwidth=20 MHz\nclick_filter=Off\ntemporal_filter=0\n");
     CHECK(s.wide == 1 && s.click_filter == 0 && s.temporal == 0 && s.combine == 2);
+    CHECK(!s.shape_wide);
+    s = from("picture_shape=16:9\n");
+    CHECK(s.shape_wide);
+    s = from("picture_shape=4:3\n");
+    CHECK(!s.shape_wide);
+    s = from("picture_shape=2:1\n");
+    CHECK(!s.shape_wide);
     s = from("bandwidth=20 MHz\nantennas=Two combined\n");
     CHECK(s.wide == 1 && s.combine == 1);
     s = from("antennas=All four\n");
